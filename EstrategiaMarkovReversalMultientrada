@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════
 // ESTRATEGIA MARKOV REVERSAL
-// Versión: 6.7 - BreakEven con offset configurable
+// Versión: 6.8 - Validación BreakEven antes de SetStopLoss (Opción A)
 //
 // Señal Original : Principal ACTIVO + Reversiones Secundario y Confirmación
 // Señal Reversal LONG  : Bloque secundario Bajista  dentro de Principal Alcista
@@ -8,17 +8,17 @@
 //
 // Gestión de posición (3 contratos):
 //   FILL:  C1, C2, C3 nacen con el MISMO SL en ticks y sus TPs individuales
-//   TP1   → cierra C1 + mueve SL de C2 y C3 a BreakEven con offset
-//   TP2   → cierra C2 (C3 sigue con SL en BreakEven)
+//   TP1   → cierra C1 + intenta mover SL de C2 y C3 a BreakEven (con validación)
+//   TP2   → cierra C2
 //   TP3   → cierra C3
 //
-// BreakEven con offset:
-//   LONG  → SL = precioEntrada - (BreakEven_OffsetTicks × TickSize)
-//   SHORT → SL = precioEntrada + (BreakEven_OffsetTicks × TickSize)
-//   Con offset = 0 el comportamiento es idéntico al v6.6 (exactamente en entrada)
-//
-// FIX v6.6: identificación de cierres por CONTADOR en lugar de parsear
-//           el nombre de la orden de salida.
+// FIX v6.8 (Opción A):
+//   Antes de llamar SetStopLoss en el TP1, se valida que el precio de
+//   BreakEven sea lógicamente válido respecto al precio de ejecución:
+//     LONG  → precioSL debe ser < execution.Price
+//     SHORT → precioSL debe ser > execution.Price
+//   Si no es válido, C2 y C3 mantienen su SL original en ticks.
+//   Esto evita el error APEX-253502-05 en live trading.
 // ═══════════════════════════════════════════════════════════════════
 
 #region Using declarations
@@ -967,6 +967,21 @@ namespace NinjaTrader.NinjaScript.Strategies
                 : precioEntradaActual + offset;
         }
 
+        /// <summary>
+        /// Opción A: valida que el precio de BreakEven sea lógicamente
+        /// colocable respecto al precio de ejecución del TP1.
+        ///   LONG  → precioSL debe ser MENOR que precioReferencia
+        ///   SHORT → precioSL debe ser MAYOR que precioReferencia
+        /// Si no es válido, retorna false y no se llama SetStopLoss.
+        /// Esto previene el error APEX-253502-05 en live trading.
+        /// </summary>
+        private bool BreakEvenEsValido(double precioSL, double precioReferencia)
+        {
+            return (posicionActual == EstadoSenal.ALCISTA)
+                ? precioSL < precioReferencia
+                : precioSL > precioReferencia;
+        }
+
         private void ResetearEstadoOperacion()
         {
             prefijoOrdenActual  = "";
@@ -986,7 +1001,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         {
             if (State == State.SetDefaults)
             {
-                Description         = "EstrategiaMarkovReversal v6.7 - BreakEven con offset configurable";
+                Description         = "EstrategiaMarkovReversal v6.8 - Validación BreakEven (Opción A)";
                 Name                = "EstrategiaMarkovReversal";
                 Calculate           = Calculate.OnBarClose;
                 EntriesPerDirection = 3;
@@ -1007,7 +1022,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Reversal_ConfirmacionTicks  = 10;
                 Reversal_DireccionPermitida = DireccionOperacion.Ambas;
 
-                BreakEven_OffsetTicks = 0;   // 0 = exactamente en la entrada (compatible v6.6)
+                BreakEven_OffsetTicks = 0;
 
                 Principal_nTicks    = 300;
                 Principal_Escape    = 180;
@@ -1046,10 +1061,10 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (HabilitarMarkov)
                     gestorMarkov = new GestorMarkov(this, BarrasPreentrenamiento, UmbralProbabilidad);
 
-                Print("✅ EstrategiaMarkovReversal v6.7");
+                Print("✅ EstrategiaMarkovReversal v6.8");
                 Print($"   Original  : {HabilitarSenalOriginal} | SL={Original_StopLossTicks} TP1={Original_TP1_Ticks} TP2={Original_TP2_Ticks} TP3={Original_TP3_Ticks}");
                 Print($"   Reversal  : {HabilitarSenalReversal} | SL={Reversal_StopLossTicks} TP1={Reversal_TP1_Ticks} TP2={Reversal_TP2_Ticks} TP3={Reversal_TP3_Ticks} Conf={Reversal_ConfirmacionTicks}");
-                Print($"   BreakEven : offset={BreakEven_OffsetTicks} ticks {(BreakEven_OffsetTicks == 0 ? "(exactamente en entrada)" : "(con respiro)")}");
+                Print($"   BreakEven : offset={BreakEven_OffsetTicks}t | Validación Opción A activa");
                 Print($"   Principal : {Principal_nTicks}/{Principal_Escape}");
                 Print($"   Secundario: {Secundario_nTicks}/{Secundario_Escape}");
                 Print($"   Confirm.  : {Confirmacion_nTicks}/{Confirmacion_Escape}");
@@ -1073,17 +1088,14 @@ namespace NinjaTrader.NinjaScript.Strategies
             {
                 if (CurrentBar < 2) return;
 
-                // PASO 1: Inicializar gestores
                 if (!gestorPrincipal.EstaInicializado()    && Close[0] > 0) gestorPrincipal.Inicializar(Close[0], Time[0]);
                 if (!gestorSecundario.EstaInicializado()   && Close[0] > 0) gestorSecundario.Inicializar(Close[0], Time[0]);
                 if (!gestorConfirmacion.EstaInicializado() && Close[0] > 0) gestorConfirmacion.Inicializar(Close[0], Time[0]);
 
-                // PASO 2: Actualizar gestores
                 if (gestorPrincipal.EstaInicializado())    gestorPrincipal.ActualizarEnBarra(High[0], Low[0], Close[0], Time[0]);
                 if (gestorSecundario.EstaInicializado())   gestorSecundario.ActualizarEnBarra(High[0], Low[0], Close[0], Time[0]);
                 if (gestorConfirmacion.EstaInicializado()) gestorConfirmacion.ActualizarEnBarra(High[0], Low[0], Close[0], Time[0]);
 
-                // PASO 3: Pre-entrenamiento Markov
                 if (HabilitarMarkov && gestorMarkov != null && !preentrenamientoCompletado
                     && CurrentBar >= BarrasPreentrenamiento + 10)
                 {
@@ -1097,7 +1109,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (LoggingDetallado && HabilitarLogging)
                     Print($"───── BARRA {CurrentBar} @ {Time[0]:HH:mm:ss} ─────");
 
-                // PASO 4: Verificar gestores activos
                 if (!gestorPrincipal.EstaActivo() || !gestorSecundario.EstaActivo()
                     || !gestorConfirmacion.EstaActivo())
                 {
@@ -1105,7 +1116,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                     return;
                 }
 
-                // PASO 5: Dirección bloque principal activo
                 var rects = gestorPrincipal.ObtenerRectangulosHistoricos();
                 if (rects.Count < 1)
                 {
@@ -1139,20 +1149,17 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (LoggingDetallado && HabilitarLogging)
                     Print($"   🟢 Principal ACTIVO: {dirP}");
 
-                // PASO 6: Actualizar flags Reversal (siempre, incluso con posición abierta)
                 if (HabilitarSenalReversal)
                     detectorReversal.ActualizarFlags(
                         High[0], Low[0], dirP,
                         LoggingDetallado && HabilitarLogging, this);
 
-                // PASO 7: Salir si hay posición abierta
                 if (Position.MarketPosition != MarketPosition.Flat)
                 {
                     if (LoggingDetallado && HabilitarLogging) Print("   ⏸️ Posición abierta");
                     return;
                 }
 
-                // PASO 8: Evaluar señales
                 if (HabilitarSenalOriginal) EvaluarSenalOriginal(dirP);
                 if (HabilitarSenalReversal && Position.MarketPosition == MarketPosition.Flat)
                     EvaluarSenalReversal(dirP);
@@ -1319,7 +1326,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 // ══════════════════════════════════════════════════════════
                 // LLENADO DE ENTRADA (C1, C2, C3)
                 // Todos reciben el mismo SL en ticks.
-                // El BreakEven se aplica en TP1, no aquí.
                 // ══════════════════════════════════════════════════════════
                 if (EsOrdenEntrada(nom) && nom.StartsWith(prefijoOrdenActual))
                 {
@@ -1329,16 +1335,13 @@ namespace NinjaTrader.NinjaScript.Strategies
                     int sl, tp1, tp2, tp3;
                     ObtenerParametros(prefijoOrdenActual, out sl, out tp1, out tp2, out tp3);
 
-                    // Guardar precio de entrada en el primer fill
                     if (contratosLlenados == 1)
                         precioEntradaActual = execution.Price;
 
-                    // TP individual según número de contrato
                     int tpTicks = (numeroContrato == 1) ? tp1
                                 : (numeroContrato == 2) ? tp2
                                 : tp3;
 
-                    // Mismo SL en ticks para los 3
                     SetStopLoss(nom,     CalculationMode.Ticks, sl,      false);
                     SetProfitTarget(nom, CalculationMode.Ticks, tpTicks);
 
@@ -1348,7 +1351,6 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                 // ══════════════════════════════════════════════════════════
                 // PROFIT TARGET ALCANZADO
-                // Identificación por contador tpsCerrados (no por nombre).
                 // ══════════════════════════════════════════════════════════
                 else if (nom.Contains("Profit target"))
                 {
@@ -1356,33 +1358,51 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                     if (tpsCerrados == 1)
                     {
-                        // ── TP1: cerrar C1 + activar BreakEven en C2 y C3 ──
-                        breakEvenActivado = true;
-                        double precioSL   = CalcularPrecioBreakEven();
+                        // ── TP1: cerrar C1 + intentar mover SL de C2 y C3 a BE ──
+                        double precioSL = CalcularPrecioBreakEven();
+                        string c2       = NombreEntrada(prefijoOrdenActual, 2);
+                        string c3       = NombreEntrada(prefijoOrdenActual, 3);
 
-                        string c2 = NombreEntrada(prefijoOrdenActual, 2);
-                        string c3 = NombreEntrada(prefijoOrdenActual, 3);
-                        SetStopLoss(c2, CalculationMode.Price, precioSL, false);
-                        SetStopLoss(c3, CalculationMode.Price, precioSL, false);
-
-                        if (HabilitarLogging)
+                        // ── OPCIÓN A: validar antes de llamar SetStopLoss ──────
+                        // Usamos execution.Price (precio real del TP1) como referencia.
+                        // LONG  → precioSL debe ser < execution.Price
+                        // SHORT → precioSL debe ser > execution.Price
+                        // Si no es válido, C2 y C3 mantienen su SL original.
+                        if (BreakEvenEsValido(precioSL, execution.Price))
                         {
-                            Print($"🎯 TP1 @ {execution.Price:F2} → C1 cerrado");
-                            Print($"   BreakEven: SL C2 y C3 → {precioSL:F2} " +
-                                  $"(entrada {precioEntradaActual:F2} {(BreakEven_OffsetTicks > 0 ? $"- {BreakEven_OffsetTicks}t offset" : "sin offset")})");
+                            breakEvenActivado = true;
+                            SetStopLoss(c2, CalculationMode.Price, precioSL, false);
+                            SetStopLoss(c3, CalculationMode.Price, precioSL, false);
+
+                            if (HabilitarLogging)
+                            {
+                                Print($"🎯 TP1 @ {execution.Price:F2} → C1 cerrado");
+                                Print($"   BreakEven: SL C2 y C3 → {precioSL:F2}" +
+                                      $"{(BreakEven_OffsetTicks > 0 ? $" ({BreakEven_OffsetTicks}t offset)" : " (sin offset)")}");
+                            }
                         }
+                        else
+                        {
+                            // No se mueve el SL — C2 y C3 mantienen SL original en ticks
+                            if (HabilitarLogging)
+                            {
+                                Print($"🎯 TP1 @ {execution.Price:F2} → C1 cerrado");
+                                Print($"   ⚠️ BreakEven NO aplicado: precio TP1 {execution.Price:F2} " +
+                                      $"ya pasó el BE {precioSL:F2} — C2 y C3 mantienen SL original");
+                            }
+                        }
+
                         tracker?.RegistrarCierreParcial(1, execution.Price, TickSize);
                     }
                     else if (tpsCerrados == 2)
                     {
-                        // ── TP2: cerrar C2 ──
                         if (HabilitarLogging)
-                            Print($"🎯 TP2 @ {execution.Price:F2} → C2 cerrado | C3 sigue con BreakEven");
+                            Print($"🎯 TP2 @ {execution.Price:F2} → C2 cerrado | C3 sigue" +
+                                  $"{(breakEvenActivado ? " con BreakEven" : " con SL original")}");
                         tracker?.RegistrarCierreParcial(2, execution.Price, TickSize);
                     }
                     else if (tpsCerrados == 3)
                     {
-                        // ── TP3: cerrar C3, operación completada ──
                         if (HabilitarLogging)
                             Print($"🏁 TP3 @ {execution.Price:F2} → Posición completa cerrada");
                         tracker?.RegistrarCierreParcial(3, execution.Price, TickSize);
@@ -1392,7 +1412,6 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                 // ══════════════════════════════════════════════════════════
                 // STOP LOSS ALCANZADO
-                // Identificación por contador slsCerrados (no por nombre).
                 // ══════════════════════════════════════════════════════════
                 else if (nom.Contains("Stop loss"))
                 {
@@ -1406,7 +1425,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                         Print($"🛑 {etiqueta} @ {execution.Price:F2}");
                     }
 
-                    // Si la posición queda flat → operación terminada
                     if (Position.MarketPosition == MarketPosition.Flat)
                     {
                         tracker?.RegistrarCierreTotal(execution.Price, TickSize);
